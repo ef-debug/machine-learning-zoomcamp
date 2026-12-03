@@ -1,0 +1,93 @@
+name: Homework 9 - Serverless Deep Learning
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lambda-test:
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: 09-serverless-deep-learning
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Download reference assets
+        run: |
+          PREFIX="https://github.com/alexeygrigorev/large-datasets/releases/download/hairstyle"
+
+          curl -fL --retry 3 -o hair_classifier_v1.onnx "${PREFIX}/hair_classifier_v1.onnx"
+          curl -fL --retry 3 -o hair_classifier_v1.onnx.data "${PREFIX}/hair_classifier_v1.onnx.data"
+          curl -fL --retry 3 -o sample.jpeg "https://habrastorage.org/webt/yf/_d/ok/yf_dokzqy3vcritme8ggnzqlvwa.jpeg"
+
+      - name: Verify SHA-256 checksums
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+
+          manifest = json.loads(Path("asset_manifest.json").read_text())
+
+          assets = {
+              "hair_classifier_v1.onnx": "model",
+              "hair_classifier_v1.onnx.data": "external_data",
+              "sample.jpeg": "sample_image"
+          }
+
+          for filename, key in assets.items():
+              actual = hashlib.sha256(Path(filename).read_bytes()).hexdigest()
+              assert actual == manifest[key]["sha256"], filename
+              print(filename, "PASS")
+          PY
+
+      - name: Build Docker image
+        run: docker build -t mlzoomcamp-2026-serverless .
+
+      - name: Start Lambda container
+        run: |
+          docker run -d --name homework09-lambda \
+            -p 9000:8080 mlzoomcamp-2026-serverless
+
+      - name: Invoke Lambda container
+        run: |
+          curl -fsS --retry 10 --retry-connrefused --retry-delay 3 \
+            -XPOST 'http://localhost:9000/2015-03-31/functions/function/invocations' \
+            -H 'Content-Type: application/json' \
+            -d '{"image_url":"https://habrastorage.org/webt/yf/_d/ok/yf_dokzqy3vcritme8ggnzqlvwa.jpeg"}' \
+            -o response.json
+
+          cat response.json
+
+      - name: Verify prediction
+        run: |
+          python - <<'PY'
+          import json
+
+          with open("response.json") as f:
+              response = json.load(f)
+
+          assert response["statusCode"] == 200
+
+          body = json.loads(response["body"])
+          probability = body["straight_probability"]
+
+          print(f"Q6 answer: {probability:.3f}")
+
+          assert abs(probability - 0.727697) < 0.02
+          print("Container inference: PASS")
+          PY
+
+      - name: Container logs
+        if: always()
+        run: docker logs homework09-lambda || true
+
+      - name: Stop container
+        if: always()
+        run: docker rm -f homework09-lambda || true
