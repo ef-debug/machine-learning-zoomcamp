@@ -1,0 +1,174 @@
+name: Homework 10 - Kubernetes and Model Serving
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kubernetes-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    env:
+      IMAGE: zoomcamp-model:2026-hw10
+      CLUSTER: mlzoomcamp-2026
+      CONTEXT: kind-mlzoomcamp-2026
+      DEPLOY_DIR: reference/cohorts/2026/homework/05-deployment
+      KUBE_DIR: 10-kubernetes
+
+    steps:
+      - name: Checkout homework repository
+        uses: actions/checkout@v6
+
+      - name: Checkout official 2026 reference
+        uses: actions/checkout@v6
+        with:
+          repository: DataTalksClub/machine-learning-zoomcamp
+          ref: 9e53195575c1e350e4137e9df093eb77899a5b2d
+          path: reference
+          persist-credentials: false
+          sparse-checkout: |
+            cohorts/2026/homework/05-deployment
+            cohorts/2026/homework/10-kubernetes
+
+      - name: Verify Kubernetes manifests
+        run: |
+          for file in deployment.yaml service.yaml hpa.yaml; do
+            cmp "$KUBE_DIR/$file" \
+              "reference/cohorts/2026/homework/10-kubernetes/$file"
+            echo "$file: PASS"
+          done
+
+      - name: Build Docker image
+        run: docker build -t "$IMAGE" "$DEPLOY_DIR"
+
+      - name: Local Docker inference - Q1
+        run: |
+          docker run -d --name homework10-local \
+            -p 9696:9696 "$IMAGE"
+
+          trap 'docker logs homework10-local; docker rm -f homework10-local' EXIT
+
+          curl -fsS --retry 30 --retry-connrefused \
+            --retry-delay 2 http://127.0.0.1:9696/health
+
+          python "$DEPLOY_DIR/q6_test.py" \
+            http://127.0.0.1:9696/predict \
+            | tee "$RUNNER_TEMP/local_prediction.txt"
+
+      - name: Install kind and kubectl
+        run: |
+          curl -fL -o kind \
+            https://kind.sigs.k8s.io/dl/v0.33.0/kind-linux-amd64
+
+          sudo install -m 0755 kind /usr/local/bin/kind
+
+          curl -fL -o kubectl \
+            https://dl.k8s.io/release/v1.37.0/bin/linux/amd64/kubectl
+
+          curl -fL -o kubectl.sha256 \
+            https://dl.k8s.io/release/v1.37.0/bin/linux/amd64/kubectl.sha256
+
+          echo "$(cat kubectl.sha256)  kubectl" | sha256sum --check
+
+          sudo install -m 0755 kubectl /usr/local/bin/kubectl
+
+      - name: Environment versions - Q2
+        run: |
+          kind --version
+          kubectl version --client
+
+      - name: Create Kubernetes cluster
+        run: |
+          kind create cluster --name "$CLUSTER" --wait 120s
+
+          kubectl cluster-info --context "$CONTEXT"
+
+      - name: Inspect default service - Q4
+        run: kubectl get services --context "$CONTEXT"
+
+      - name: Load Docker image - Q5
+        run: |
+          kind load docker-image "$IMAGE" \
+            --name "$CLUSTER"
+
+      - name: Deploy model API - Q6
+        run: |
+          kubectl apply -f "$KUBE_DIR/deployment.yaml" \
+            --context "$CONTEXT"
+
+          kubectl rollout status deployment/subscription \
+            --context "$CONTEXT" --timeout=180s
+
+          kubectl get pods --context "$CONTEXT"
+
+      - name: Create Kubernetes service - Q7
+        run: |
+          kubectl apply -f "$KUBE_DIR/service.yaml" \
+            --context "$CONTEXT"
+
+          kubectl get service subscription \
+            --context "$CONTEXT"
+
+      - name: Kubernetes inference
+        run: |
+          kubectl port-forward service/subscription 9696:80 \
+            --address 127.0.0.1 \
+            --context "$CONTEXT" &
+
+          PF_PID=$!
+          trap 'kill "$PF_PID" 2>/dev/null || true' EXIT
+
+          curl -fsS --retry 30 --retry-connrefused \
+            --retry-delay 2 http://127.0.0.1:9696/health
+
+          python "$DEPLOY_DIR/q6_test.py" \
+            http://127.0.0.1:9696/predict \
+            | tee "$RUNNER_TEMP/kubernetes_prediction.txt"
+
+      - name: Compare predictions
+        run: |
+          python - <<'PY'
+          import ast
+          import os
+          from pathlib import Path
+
+          folder = Path(os.environ["RUNNER_TEMP"])
+
+          local = ast.literal_eval(
+              (folder / "local_prediction.txt").read_text()
+          )
+
+          kubernetes = ast.literal_eval(
+              (folder / "kubernetes_prediction.txt").read_text()
+          )
+
+          p1 = local["conversion_probability"]
+          p2 = kubernetes["conversion_probability"]
+
+          print(f"Q1 answer: {p1:.3f}")
+          print(f"Kubernetes probability: {p2:.3f}")
+          print(f"Absolute difference: {abs(p1-p2):.8f}")
+
+          assert abs(p1-p2) <= 0.005
+          print("Inference comparison: PASS")
+          PY
+
+      - name: Configure HPA - Q8
+        run: |
+          kubectl apply -f "$KUBE_DIR/hpa.yaml" \
+            --context "$CONTEXT"
+
+          kubectl get hpa subscription-hpa \
+            --context "$CONTEXT"
+
+      - name: Inspect cluster
+        run: |
+          kubectl get deployments,pods,services,hpa \
+            --context "$CONTEXT"
+
+      - name: Cleanup cluster
+        if: always()
+        run: kind delete cluster --name "$CLUSTER"
